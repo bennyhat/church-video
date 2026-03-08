@@ -38,37 +38,32 @@ public sealed class DesktopDuplicator : IDisposable
         _adapterIndex = adapterIndex;
         _outputIndex = outputIndex;
 
-        // --- Create DXGI Factory and get the target adapter ---
-        var factory = CreateDXGIFactory1<IDXGIFactory1>();
-        var adapter = factory.GetAdapter1(adapterIndex);
+        var dxgiFactory = CreateDXGIFactory1<IDXGIFactory1>();
+        var graphicsAdapter = dxgiFactory.GetAdapter1(adapterIndex);
 
-        // --- Create D3D11 device on the target adapter ---
         // DriverType.Unknown because we're specifying an explicit adapter.
         // BgraSupport needed for GDI+ interop (BGRA pixel format).
         D3D11CreateDevice(
-            adapter,
+            graphicsAdapter,
             DriverType.Unknown,
             DeviceCreationFlags.BgraSupport,
             [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0],
             out _device!,
             out _context!).CheckError();
 
-        // --- Get output dimensions and create duplication ---
-        var output = adapter.GetOutput(outputIndex);
-        var desc = output.Description;
-        Width = desc.DesktopCoordinates.Right - desc.DesktopCoordinates.Left;
-        Height = desc.DesktopCoordinates.Bottom - desc.DesktopCoordinates.Top;
+        var displayOutput = graphicsAdapter.GetOutput(outputIndex);
+        var outputCoordinates = displayOutput.Description.DesktopCoordinates;
+        Width = outputCoordinates.Right - outputCoordinates.Left;
+        Height = outputCoordinates.Bottom - outputCoordinates.Top;
 
-        var output1 = output.QueryInterface<IDXGIOutput1>();
-        _duplication = output1.DuplicateOutput(_device);
+        var duplicationCapableOutput = displayOutput.QueryInterface<IDXGIOutput1>();
+        _duplication = duplicationCapableOutput.DuplicateOutput(_device);
 
-        // Dispose intermediates (device and duplication hold their own refs)
-        output1.Dispose();
-        output.Dispose();
-        adapter.Dispose();
-        factory.Dispose();
+        duplicationCapableOutput.Dispose();
+        displayOutput.Dispose();
+        graphicsAdapter.Dispose();
+        dxgiFactory.Dispose();
 
-        // --- Create CPU-readable staging texture for pixel readback ---
         _stagingTexture = _device.CreateTexture2D(new Texture2DDescription
         {
             Width = Width,
@@ -81,8 +76,7 @@ public sealed class DesktopDuplicator : IDisposable
             CPUAccessFlags = CpuAccessFlags.Read,
         });
 
-        // Pre-allocate row buffer to avoid per-frame allocation
-        _rowBuffer = new byte[Width * 4]; // 4 bytes per pixel (BGRA)
+        _rowBuffer = new byte[Width * 4];
     }
 
     /// <summary>
@@ -102,37 +96,32 @@ public sealed class DesktopDuplicator : IDisposable
             _frameAcquired = false;
         }
 
-        // --- Acquire the next desktop frame from DXGI ---
-        // AcquireNextFrame will return DXGI_ERROR_WAIT_TIMEOUT if the desktop
-        // hasn't changed, which Vortice surfaces as an exception or failure Result.
-        IDXGIResource? resource;
+        IDXGIResource? frameResource;
         try
         {
-            _duplication.AcquireNextFrame(timeoutMs, out _, out resource);
+            _duplication.AcquireNextFrame(timeoutMs, out _, out frameResource);
         }
         catch
         {
-            return null; // Timeout or transient error
+            return null;
         }
 
-        if (resource == null)
+        if (frameResource == null)
             return null;
 
         _frameAcquired = true;
 
         try
         {
-            // --- Copy GPU texture to CPU-accessible staging texture ---
-            using var gpuTexture = resource.QueryInterface<ID3D11Texture2D>();
-            resource.Dispose();
+            using var capturedTexture = frameResource.QueryInterface<ID3D11Texture2D>();
+            frameResource.Dispose();
 
-            _context.CopyResource(_stagingTexture, gpuTexture);
+            _context.CopyResource(_stagingTexture, capturedTexture);
 
-            // --- Map staging texture and copy pixels to Bitmap ---
-            var mapped = _context.Map(_stagingTexture, 0, MapMode.Read);
+            var cpuReadableFrame = _context.Map(_stagingTexture, 0, MapMode.Read);
             try
             {
-                return CopyToBitmap(mapped);
+                return CopyToBitmap(cpuReadableFrame);
             }
             finally
             {
@@ -157,11 +146,11 @@ public sealed class DesktopDuplicator : IDisposable
 
         try
         {
-            using var factory = CreateDXGIFactory1<IDXGIFactory1>();
-            using var adapter = factory.GetAdapter1(_adapterIndex);
-            using var output = adapter.GetOutput(_outputIndex);
-            using var output1 = output.QueryInterface<IDXGIOutput1>();
-            _duplication = output1.DuplicateOutput(_device);
+            using var dxgiFactory = CreateDXGIFactory1<IDXGIFactory1>();
+            using var graphicsAdapter = dxgiFactory.GetAdapter1(_adapterIndex);
+            using var displayOutput = graphicsAdapter.GetOutput(_outputIndex);
+            using var duplicationCapableOutput = displayOutput.QueryInterface<IDXGIOutput1>();
+            _duplication = duplicationCapableOutput.DuplicateOutput(_device);
             return true;
         }
         catch
@@ -172,32 +161,30 @@ public sealed class DesktopDuplicator : IDisposable
 
     /// <summary>
     /// Copies pixel data from a mapped GPU staging texture into a GDI+ Bitmap.
-    /// The staging texture uses B8G8R8A8_UNorm format which maps directly to
-    /// PixelFormat.Format32bppArgb (both are BGRA byte order).
+    /// B8G8R8A8_UNorm maps directly to Format32bppArgb (both BGRA byte order).
+    /// Copies row-by-row because GPU row pitch may differ from bitmap stride.
     /// </summary>
-    private Bitmap CopyToBitmap(MappedSubresource mapped)
+    private Bitmap CopyToBitmap(MappedSubresource gpuMappedFrame)
     {
         var bitmap = new Bitmap(Width, Height, PixelFormat.Format32bppArgb);
-        var bmpData = bitmap.LockBits(
+        var lockedPixelData = bitmap.LockBits(
             new Rectangle(0, 0, Width, Height),
             ImageLockMode.WriteOnly,
             PixelFormat.Format32bppArgb);
 
         try
         {
-            // Copy row-by-row because GPU row pitch may differ from bitmap stride
-            // (GPU textures are often aligned to 256-byte boundaries)
             for (int y = 0; y < Height; y++)
             {
-                var srcRow = mapped.DataPointer + y * mapped.RowPitch;
-                var dstRow = bmpData.Scan0 + y * bmpData.Stride;
-                Marshal.Copy(srcRow, _rowBuffer, 0, _rowBuffer.Length);
-                Marshal.Copy(_rowBuffer, 0, dstRow, _rowBuffer.Length);
+                var gpuRow = gpuMappedFrame.DataPointer + y * gpuMappedFrame.RowPitch;
+                var bitmapRow = lockedPixelData.Scan0 + y * lockedPixelData.Stride;
+                Marshal.Copy(gpuRow, _rowBuffer, 0, _rowBuffer.Length);
+                Marshal.Copy(_rowBuffer, 0, bitmapRow, _rowBuffer.Length);
             }
         }
         finally
         {
-            bitmap.UnlockBits(bmpData);
+            bitmap.UnlockBits(lockedPixelData);
         }
 
         return bitmap;
